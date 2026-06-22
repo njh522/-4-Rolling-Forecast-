@@ -39,103 +39,364 @@ st.markdown("<p style='color:#A0AEC0; font-size:1.1rem;'>고객사 FCST에 의�
 
 base_dir = r"c:\Users\power\OneDrive\문서\PowernetMessenger"
 
+# 우선 거래선 목록 (상단 노출)
+PRIORITY_CUSTOMERS = ['Coway']
+
 @st.cache_data
 def load_dashboard_v5():
     sales_df = dp.load_and_merge_data(base_dir)
     if sales_df is None or sales_df.empty:
-        return None, None
+        return None, None, None
     analysis_df = dp.analyze_models(sales_df)
-    return sales_df, analysis_df
+    inv_df = dp.extract_inventory(base_dir)
+    return sales_df, analysis_df, inv_df
 
-sales_df, analysis_df = load_dashboard_v5()
+sales_df, analysis_df, inv_df = load_dashboard_v5()
 
 if sales_df is None:
     st.error(f"데이터를 불러오지 못했습니다. 경로 확인: {base_dir}")
     st.stop()
 
-st.markdown("### 📊 전사 고객사 기질 요약")
-col1, col2, col3 = st.columns(3)
+# --- 사이드바: 거래선 필터 ---
+st.sidebar.markdown("### 🏢 거래선 필터")
+all_customers = sorted(sales_df['customer'].unique())
+
+# 우선 거래선을 맨 위로
+priority_present = [c for c in PRIORITY_CUSTOMERS if c in all_customers]
+other_customers = [c for c in all_customers if c not in PRIORITY_CUSTOMERS]
+ordered_customers = priority_present + other_customers
+
+# 기본값: Coway만 선택
+filter_mode = st.sidebar.radio("보기 모드", ["🎯 우선 거래선만 (Coway)", "📋 전체 거래선", "🔧 직접 선택"], index=0)
+
+if filter_mode == "🎯 우선 거래선만 (Coway)":
+    selected_customers = priority_present
+elif filter_mode == "📋 전체 거래선":
+    selected_customers = all_customers
+else:
+    selected_customers = st.sidebar.multiselect("거래선 선택", ordered_customers, default=priority_present)
+
+# 필터된 데이터
+filtered_sales = sales_df[sales_df['customer'].isin(selected_customers)]
+filtered_analysis = analysis_df[analysis_df['업체(거래선)'].isin(selected_customers)]
+
+# --- 상단 메트릭 ---
+st.markdown("### 📊 거래선 기질 및 재고 요약")
+filter_label = ", ".join(selected_customers) if len(selected_customers) <= 3 else f"{len(selected_customers)}개 거래선"
+st.caption(f"📌 현재 필터: **{filter_label}**")
+
+col1, col2, col3, col4 = st.columns(4)
 with col1:
-    total_customers = sales_df['customer'].nunique()
-    st.metric("총 등록 고객사 / 모델 수", f"{total_customers} 사 / {len(analysis_df)} 종")
+    st.metric("등록 모델 수", f"{filtered_analysis['model'].nunique()} 종")
 with col2:
-    vol_cnt = len(analysis_df[analysis_df['불규칙오더(변동성) 등급'].str.contains('극심')])
-    st.metric("🚨 긴급 오더 잦은 요주의 모델 (버퍼필수)", f"{vol_cnt:,} 종")
+    vol_cnt = len(filtered_analysis[filtered_analysis['불규칙오더(변동성) 등급'].str.contains('극심')])
+    st.metric("🚨 긴급오더 요주의 모델", f"{vol_cnt:,} 종")
 with col3:
-    season_cnt = len(analysis_df[~analysis_df['역대 데이터 성수기 패턴'].str.contains('부족|균등|없음')])
-    st.metric("⏰ 계절성(시즈널리티) 보유 모델", f"{season_cnt:,} 종")
+    season_cnt = len(filtered_analysis[~filtered_analysis['역대 데이터 성수기 패턴'].str.contains('부족|균등|없음')])
+    st.metric("⏰ 계절성 보유 모델", f"{season_cnt:,} 종")
+with col4:
+    if inv_df is not None and not inv_df.empty:
+        filtered_models = filtered_sales['model'].unique()
+        inv_filtered = inv_df[inv_df['model'].isin(filtered_models)]
+        total_inv = inv_filtered['inventory'].sum()
+        inv_models = inv_filtered['model'].nunique()
+    else:
+        total_inv = 0
+        inv_models = 0
+    st.metric("📦 마감 실재고량", f"{total_inv:,} 개 ({inv_models} 종)")
 
 st.markdown("---")
 
 tab1, tab2, tab3 = st.tabs([
-    "🎯 [메인] 영업/생판회의 4개월치 확정 롤링 플랜", 
-    "🏢 고객사/제품별 오더 습성 전체 목록", 
-    "🔍 단일 품목 딥-시계열 및 외부/명절요인 차트"
+    "🎯 [메인] 4개월 롤링 Forecast",
+    "🏢 오더 습성 전체 목록",
+    "🔍 단일 품목 연도별 비교 & AI 인사이트"
 ])
 
 # 1. 생판회의용
 with tab1:
-    st.subheader("🎯 영업사원 맞춤형 M~M+3 롤링 Forecast")
-    st.markdown("당월 1일부터 +3개월까지 총 4개월간의 예상 물량을 보여줍니다. 담당자는 모델 옆에 표기된 **[성수기/변동성 알람]**을 참고하여 FCST가 없더라도 자재 발주량(안전 버퍼 포함)을 즉각 타결할 수 있습니다.")
-    
+    st.subheader("🎯 M~M+3 롤링 Forecast 및 실재고 연동 자재계획")
+    st.markdown("당월 1일부터 +3개월까지 총 4개월간의 예상 물량을 보여주며, **현재 실재고량**을 자동으로 차감하여 **순소요량**과 변동성을 가산한 **최종 추천 조달량**을 연산합니다.")
+
+    st.info("💡 **팁**: 대시보드의 연산 대기 시간을 없애려면 터미널에서 `python run_forecast_batch.py`를 가동하여 **AI 예측 캐시**를 미리 갱신해 두세요.")
+
     if st.button("🚀 전체 모델 4개월물량 AI 계산 추출", type="primary"):
-        with st.spinner("한국 공휴일 반영 및 4개월치 Forecast Rolling 연산 중입니다..."):
-            pred_df, tgt_months = dp.generate_rolling_4m_forecast(sales_df)
-            
-            # Merge with analysis profile
-            final_df = pred_df.merge(analysis_df, how='left', on=['업체(거래선)', 'model'])
-            
-            # Reorder nicely
-            month_cols = [f"{mon.year}년 {mon.month}월" for mon in tgt_months]
-            cols = ['업체(거래선)', 'model', '불규칙오더(변동성) 등급', '가이던스(액션플랜)', '역대 데이터 성수기 패턴'] + month_cols + ['4개월 총합계(자재준비)']
-            show_final = final_df[cols].sort_values(by='4개월 총합계(자재준비)', ascending=False).reset_index(drop=True)
-            
-            st.dataframe(show_final, use_container_width=True, height=600)
-            
-            csv = show_final.to_csv(index=False).encode('utf-8-sig')
-            st.download_button("생판회의 결과 엑셀 반출 (CSV)", data=csv, file_name="영업회의_4m_Rolling_Forecast_kr.csv")
+        pred_df, tgt_months = dp.load_rolling_forecast_cache(base_dir)
+
+        if pred_df is not None and len(pred_df) > 0:
+            st.success("💾 오프라인 AI 예측 캐시를 로드하였습니다. (0.1초 소요)")
+        else:
+            st.warning("⚠️ 캐시 없음. 실시간 Prophet AI 예측 연산을 시작합니다. (수 분 소요)")
+            with st.spinner("한국 공휴일 반영 및 4개월치 Forecast Rolling 연산 중..."):
+                pred_df, tgt_months = dp.generate_rolling_4m_forecast(filtered_sales)
+                import os
+                try:
+                    pred_df.to_csv(os.path.join(base_dir, "rolling_forecast_cache.csv"), index=False, encoding='utf-8-sig')
+                except Exception:
+                    pass
+
+        # 선택된 거래선만 필터
+        pred_df = pred_df[pred_df['업체(거래선)'].isin(selected_customers)]
+
+        final_df = pred_df.merge(filtered_analysis, how='left', on=['업체(거래선)', 'model'])
+
+        if inv_df is not None and not inv_df.empty:
+            final_df = final_df.merge(inv_df, how='left', on='model')
+        else:
+            final_df['inventory'] = 0
+
+        final_df = dp.calculate_net_requirements(final_df)
+
+        month_cols = [f"{mon.year}년 {mon.month}월" for mon in tgt_months]
+        cols = [
+            '업체(거래선)', 'model', '불규칙오더(변동성) 등급', '가이던스(액션플랜)', '역대 데이터 성수기 패턴',
+            '현재 실재고량'
+        ] + month_cols + [
+            '4개월 총합계(자재준비)', '순소요량', '최종 추천 조달량'
+        ]
+
+        # 존재하는 컬럼만 선택
+        cols = [c for c in cols if c in final_df.columns]
+        show_final = final_df[cols].sort_values(by='최종 추천 조달량', ascending=False).reset_index(drop=True)
+
+        st.dataframe(show_final, use_container_width=True, height=600)
+
+        csv = show_final.to_csv(index=False).encode('utf-8-sig')
+        st.download_button("생판회의 결과 엑셀 반출 (CSV)", data=csv, file_name="영업회의_4m_Rolling_Forecast_kr.csv")
 
 # 2. 고객사 분석
 with tab2:
     st.subheader("🏢 업체별 오더 습성 및 기질 파노라마")
     st.markdown("특정 업체가 FCST 관리를 잘 안 하고 갑자기 들이닥치는지(극심), 혹은 매달 꼬박꼬박 가져가는 안정형 효자(안정)인지 3년 치 표준편차를 기반으로 점수화(CV 등급)한 표입니다.")
-    st.dataframe(analysis_df[['업체(거래선)', 'model', '불규칙오더(변동성) 등급', '가이던스(액션플랜)', '역대 데이터 성수기 패턴']], use_container_width=True, height=500)
+    st.dataframe(filtered_analysis[['업체(거래선)', 'model', '불규칙오더(변동성) 등급', '가이던스(액션플랜)', '역대 데이터 성수기 패턴']], use_container_width=True, height=500)
 
-# 3. 차트
+# 3. 단일 품목 딥 분석
 with tab3:
-    st.subheader("🔍 담당자 눈으로 확인하는 딥-시계열 & 사이클 증명 차트")
-    st.markdown("AI 알고리즘이 도대체 무슨 근거로 특정 달에 발주가 찍힌다고 보았는지 시계열 분리도(Trend vs Seasonality)를 확인하세요.")
-    
+    st.subheader("🔍 단일 품목 연도별 비교 분석 & AI 예측 인사이트")
+    st.markdown("선택한 품목의 **연도별 월 출하 패턴**을 한눈에 비교하고, AI가 예측한 **향후 전망**과 그 근거를 확인하세요.")
+
     colA, colB = st.columns(2)
     with colA:
-        cust_list = sorted(sales_df['customer'].unique())
-        selected_cust = st.selectbox("1. 업체(거래선) 선택", cust_list)
+        # 우선 거래선을 맨 위에 배치
+        cust_list_tab3 = priority_present + [c for c in sorted(filtered_sales['customer'].unique()) if c not in PRIORITY_CUSTOMERS]
+        selected_cust = st.selectbox("1. 업체(거래선) 선택", cust_list_tab3)
     with colB:
-        model_list = sorted(sales_df[sales_df['customer'] == selected_cust]['model'].unique())
-        selected_model = st.selectbox("2. 분석할 모델 선택", model_list) if model_list else None
-            
+        # 해당 거래선의 모델을 활성 수량 기준으로 정렬
+        cust_models_df = filtered_sales[filtered_sales['customer'] == selected_cust]
+        model_totals = cust_models_df.groupby('model')['y'].sum().sort_values(ascending=False)
+        active_models = model_totals[model_totals > 0].index.tolist()
+        inactive_models = model_totals[model_totals == 0].index.tolist()
+        model_list = active_models + inactive_models
+        selected_model = st.selectbox("2. 분석할 모델 선택 (활성 수량순)", model_list) if model_list else None
+
     if selected_model:
-        model_df = sales_df[(sales_df['customer'] == selected_cust) & (sales_df['model'] == selected_model)].sort_values(by='ds')
-        
-        # 합계 처리
+        model_df = filtered_sales[(filtered_sales['customer'] == selected_cust) & (filtered_sales['model'] == selected_model)].sort_values(by='ds')
         m_df_run = model_df.groupby('ds')['y'].sum().reset_index()
-        
-        st.write(f"과거 총 {len(m_df_run)}개월 차의 데이터가 학습되었습니다.")
-        fig = px.line(m_df_run, x="ds", y="y", title="📊 과거 물동량 스파이크 차트", markers=True, template="plotly_dark")
-        fig.update_traces(line_color='#FF3366')
+
+        now = datetime.datetime.now()
+        current_year = now.year
+        current_month = now.month
+
+        m_df_run['year'] = m_df_run['ds'].dt.year
+        m_df_run['month'] = m_df_run['ds'].dt.month
+        past_data = m_df_run[m_df_run['ds'] < datetime.datetime(current_year, current_month, 1)]
+        available_years = sorted(past_data['year'].unique())
+
+        # --- 1. 연도별 월 오버레이 비교 차트 ---
+        st.markdown("#### 📊 연도별 월 출하량 비교 차트")
+
+        year_colors = {
+            2023: '#6B7280',
+            2024: '#60A5FA',
+            2025: '#34D399',
+            2026: '#FF3366',
+            2027: '#F59E0B',
+        }
+        month_labels = ['1월','2월','3월','4월','5월','6월','7월','8월','9월','10월','11월','12월']
+
+        fig = go.Figure()
+
+        for yr in available_years:
+            yr_data = past_data[past_data['year'] == yr]
+            if yr_data.empty or yr_data['y'].sum() == 0:
+                continue
+            color = year_colors.get(yr, '#9CA3AF')
+            is_current = (yr == current_year)
+
+            fig.add_trace(go.Scatter(
+                x=yr_data['month'],
+                y=yr_data['y'],
+                mode='lines+markers',
+                name=f'{yr}년' + (' (올해)' if is_current else ''),
+                line=dict(
+                    color=color,
+                    width=3.5 if is_current else 1.8,
+                    dash='solid' if is_current else 'dot'
+                ),
+                marker=dict(size=8 if is_current else 5, symbol='circle'),
+                opacity=1.0 if is_current else 0.7
+            ))
+
+        # --- Prophet 예측 ---
+        forecast_added = False
+        if len(past_data) >= 6:
+            try:
+                import logging
+                logging.getLogger('cmdstanpy').setLevel(logging.ERROR)
+
+                train_df = past_data[['ds', 'y']].copy()
+                prophet_m = Prophet(yearly_seasonality=True, daily_seasonality=False,
+                           weekly_seasonality=False, uncertainty_samples=200)
+                prophet_m.add_country_holidays(country_name='KR')
+                prophet_m.fit(train_df)
+
+                future = prophet_m.make_future_dataframe(periods=7, freq='MS')
+                fc = prophet_m.predict(future)
+
+                forecast_start = datetime.datetime(current_year, current_month, 1)
+                fc_future = fc[fc['ds'] >= forecast_start].copy()
+                fc_future['month'] = fc_future['ds'].dt.month
+                fc_future['fc_year'] = fc_future['ds'].dt.year
+
+                fc_this_year = fc_future[fc_future['fc_year'] == current_year]
+
+                if not fc_this_year.empty:
+                    fc_months = fc_this_year['month'].values
+                    yhat_upper = fc_this_year['yhat_upper'].clip(lower=0).values
+                    yhat_lower = fc_this_year['yhat_lower'].clip(lower=0).values
+                    yhat = fc_this_year['yhat'].clip(lower=0).values
+
+                    fig.add_trace(go.Scatter(
+                        x=list(fc_months) + list(fc_months[::-1]),
+                        y=list(yhat_upper) + list(yhat_lower[::-1]),
+                        fill='toself',
+                        fillcolor='rgba(255, 51, 102, 0.12)',
+                        line=dict(color='rgba(255,255,255,0)'),
+                        name='AI 예측 신뢰구간 (80%)',
+                        showlegend=True, hoverinfo='skip'
+                    ))
+
+                    fig.add_trace(go.Scatter(
+                        x=fc_months, y=yhat,
+                        mode='lines+markers',
+                        name=f'{current_year}년 AI 예측',
+                        line=dict(color='#FF3366', width=3, dash='dashdot'),
+                        marker=dict(size=7, symbol='diamond', line=dict(width=1.5, color='white')),
+                        opacity=0.9
+                    ))
+                    forecast_added = True
+
+                    yr_actual = past_data[past_data['year'] == current_year]
+                    if not yr_actual.empty:
+                        last_m = yr_actual['month'].max()
+                        last_v = yr_actual[yr_actual['month'] == last_m]['y'].values[0]
+                        fig.add_trace(go.Scatter(
+                            x=[last_m, fc_months[0]], y=[last_v, yhat[0]],
+                            mode='lines', line=dict(color='#FF3366', width=2, dash='dashdot'),
+                            showlegend=False, opacity=0.5
+                        ))
+            except Exception:
+                pass
+
+        fig.update_layout(
+            template='plotly_dark',
+            paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+            xaxis=dict(tickmode='array', tickvals=list(range(1, 13)), ticktext=month_labels,
+                       title='월', gridcolor='rgba(255,255,255,0.06)', range=[0.5, 12.5]),
+            yaxis=dict(title='출하량 (수량)', gridcolor='rgba(255,255,255,0.06)'),
+            legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='center', x=0.5, font=dict(size=12)),
+            height=480, margin=dict(t=60, b=40), hovermode='x unified'
+        )
+        fig.add_vline(x=current_month - 0.5, line_dash="dot", line_color="rgba(255,255,255,0.3)",
+                      annotation_text="현재", annotation_position="top")
+
         st.plotly_chart(fig, use_container_width=True)
-        
-        if len(m_df_run) >= 12:
-            m = Prophet(yearly_seasonality=True, daily_seasonality=False, weekly_seasonality=False)
-            m.add_country_holidays(country_name='KR')
-            m.fit(m_df_run)
-            
-            future = m.make_future_dataframe(periods=12, freq='MS')
-            forecast = m.predict(future)
-            
-            st.markdown("#### ⏳ AI 계절성(매년 고정되는 성수기 사이클) 성분 추출결과")
-            fig_comp = m.plot_components(forecast)
-            st.pyplot(fig_comp)
-            st.info("※ 위 차트의 두 번째 패널(yearly)을 보시면 1월부터 12월까지 매해 평균적으로 어느 달에 오르막길을 타는지(초과 시즈널리티) 바로 확인할 수 있습니다.")
-        else:
-            st.warning("데이터가 12개월(1년) 어치 이상 확보되어야 연별 계절성 사이클을 추적할 수 있습니다.")
+
+        # --- 2. AI 분석 인사이트 카드 ---
+        st.markdown("---")
+        st.markdown("#### 🧠 AI 분석 인사이트")
+
+        model_analysis = analysis_df[
+            (analysis_df['업체(거래선)'] == selected_cust) &
+            (analysis_df['model'] == selected_model)
+        ]
+        active_months = past_data[past_data['y'] > 0]
+        total_months_cnt = len(past_data)
+        active_count = len(active_months)
+
+        col_i1, col_i2, col_i3 = st.columns(3)
+
+        with col_i1:
+            st.markdown("""<div style='background: linear-gradient(135deg, rgba(255,51,102,0.15), rgba(255,51,102,0.05));
+                border-radius:12px; padding:20px; border-left: 4px solid #FF3366;'>
+                <h4 style='margin:0 0 12px 0; color:#FF3366;'>📈 변동성 분석</h4>""", unsafe_allow_html=True)
+            if not model_analysis.empty:
+                st.markdown(f"**등급**: {model_analysis.iloc[0]['불규칙오더(변동성) 등급']}")
+                st.markdown(f"**CV 지수**: {model_analysis.iloc[0]['12개월 평점(CV)']:.2f}")
+                st.markdown(f"**권장 조치**: {model_analysis.iloc[0]['가이던스(액션플랜)']}")
+            else:
+                st.markdown("분석 데이터 없음")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        with col_i2:
+            st.markdown("""<div style='background: linear-gradient(135deg, rgba(96,165,250,0.15), rgba(96,165,250,0.05));
+                border-radius:12px; padding:20px; border-left: 4px solid #60A5FA;'>
+                <h4 style='margin:0 0 12px 0; color:#60A5FA;'>🌊 계절성 & 패턴</h4>""", unsafe_allow_html=True)
+            if not model_analysis.empty:
+                st.markdown(f"**성수기 패턴**: {model_analysis.iloc[0]['역대 데이터 성수기 패턴']}")
+            if not past_data.empty and active_count > 0:
+                monthly_avg = past_data.groupby('month')['y'].mean()
+                if monthly_avg.sum() > 0:
+                    peak_month = monthly_avg.idxmax()
+                    overall_avg = monthly_avg.mean()
+                    if overall_avg > 0:
+                        st.markdown(f"**최대 출하월**: {int(peak_month)}월 (평균 대비 {monthly_avg.max()/overall_avg:.1f}배)")
+                    low_vals = monthly_avg[monthly_avg > 0]
+                    if not low_vals.empty:
+                        st.markdown(f"**최소 출하월**: {int(low_vals.idxmin())}월")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        with col_i3:
+            st.markdown("""<div style='background: linear-gradient(135deg, rgba(52,211,153,0.15), rgba(52,211,153,0.05));
+                border-radius:12px; padding:20px; border-left: 4px solid #34D399;'>
+                <h4 style='margin:0 0 12px 0; color:#34D399;'>🎯 예측 근거 요약</h4>""", unsafe_allow_html=True)
+            if not past_data.empty:
+                st.markdown(f"**학습 기간**: {past_data['ds'].min().strftime('%Y.%m')} ~ {past_data['ds'].max().strftime('%Y.%m')}")
+            st.markdown(f"**총 데이터**: {total_months_cnt}개월 (활성 {active_count}개월)")
+            if total_months_cnt >= 12:
+                st.markdown("**예측 방식**: Prophet 시계열 AI")
+                st.markdown("**반영 요소**: 한국 공휴일, 연간 계절성, 장기 추세")
+            elif total_months_cnt >= 3:
+                st.markdown("**예측 방식**: 최근 3개월 이동평균")
+            else:
+                st.markdown("**예측 방식**: 판단 불가 (데이터 부족)")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        # --- 3. 상세 수치 테이블 ---
+        st.markdown("")
+        with st.expander("📋 연도별 월 출하량 상세 수치 테이블", expanded=False):
+            if not past_data.empty:
+                pivot = past_data.pivot_table(index='year', columns='month', values='y', aggfunc='sum', fill_value=0)
+                pivot.columns = [f'{int(m)}월' for m in pivot.columns]
+                pivot.index = [f'{int(y)}년' for y in pivot.index]
+                pivot['연합계'] = pivot.sum(axis=1)
+                st.dataframe(pivot, use_container_width=True)
+
+        # --- 4. 전년 동기 비교 ---
+        if current_year in available_years and (current_year - 1) in available_years:
+            this_yr = past_data[(past_data['year'] == current_year) & (past_data['month'] <= current_month - 1)]
+            last_yr = past_data[(past_data['year'] == current_year - 1) & (past_data['month'] <= current_month - 1)]
+            this_total = this_yr['y'].sum()
+            last_total = last_yr['y'].sum()
+            if last_total > 0:
+                growth = (this_total - last_total) / last_total * 100
+                growth_icon = "📈" if growth > 0 else "📉"
+                growth_color = "#34D399" if growth > 0 else "#FF3366"
+                st.markdown(f"""
+                <div style='background: rgba(255,255,255,0.03); border-radius:12px; padding:16px 24px;
+                    margin-top:8px; border: 1px solid rgba(255,255,255,0.08);'>
+                    <span style='font-size:1.1rem;'>{growth_icon} <strong>전년 동기 대비</strong> (1~{current_month-1}월):
+                    올해 <strong>{int(this_total):,}</strong> vs 작년 <strong>{int(last_total):,}</strong>
+                    <span style='color:{growth_color}; font-weight:bold; font-size:1.2rem;'>{growth:+.1f}%</span></span>
+                </div>
+                """, unsafe_allow_html=True)
