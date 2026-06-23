@@ -26,24 +26,32 @@ def extract_sales(file_path, sheet_name, year):
             sub_idx = i
             break
             
-    col_map = {}
+    qty_cols = {}
+    amt_cols = {}
     model_col = None
     customer_col = None
     
+    # 모델 및 고객사 컬럼 인덱스 찾기
     for c in range(df.shape[1]):
         h_val = str(df.iloc[header_idx, c]).strip()
-        s_val = str(df.iloc[sub_idx, c]).strip()
-        
         if h_val == '모델':
             model_col = c
         if '거래선' in h_val or '고객사' in h_val or '업체' in h_val:
             customer_col = c
             
+    # 월별 수량 및 금액 컬럼 인덱스 매핑 (수량 바로 오른쪽 열이 금액인 구조)
+    for c in range(df.shape[1] - 1):
+        h_val = str(df.iloc[header_idx, c]).strip()
+        s_val = str(df.iloc[sub_idx, c]).strip()
+        s_val_next = str(df.iloc[sub_idx, c+1]).strip()
+        
         if h_val.endswith('월') and len(h_val) <= 3 and h_val[:-1].isdigit():
             month = int(h_val[:-1])
-            if s_val == '수량' or '수량' in str(df.iloc[sub_idx, c]):
-                date_str = f"{year}-{month:02d}-01"
-                col_map[c] = date_str
+            date_str = f"{year}-{month:02d}-01"
+            
+            if '수량' in s_val and '금액' in s_val_next:
+                qty_cols[c] = date_str
+                amt_cols[c+1] = date_str
 
     if model_col is None:
         return pd.DataFrame()
@@ -76,19 +84,29 @@ def extract_sales(file_path, sheet_name, year):
         if is_skip_row(customer):
             continue
             
-        for c, date_str in col_map.items():
-            qty = df.iloc[i, c]
+        for q_col, date_str in qty_cols.items():
+            a_col = q_col + 1
+            qty = df.iloc[i, q_col]
+            amt = df.iloc[i, a_col]
+            
             try:
                 qty = float(qty)
-                if pd.isna(qty): qty = 0
+                if pd.isna(qty): qty = 0.0
             except:
-                qty = 0
+                qty = 0.0
+                
+            try:
+                amt = float(amt)
+                if pd.isna(amt): amt = 0.0
+            except:
+                amt = 0.0
                 
             data_rows.append({
                 'ds': date_str,
                 'customer': customer,
                 'model': model,
-                'y': int(qty)
+                'y': int(qty * 1000),      # 수량은 실제 개수 단위(EA)
+                'amount': amt             # 금액은 백만원 단위
             })
             
     return pd.DataFrame(data_rows)
@@ -169,7 +187,7 @@ def analyze_models(sales_df, current_date=None):
         current_date = datetime.datetime(today.year, today.month, 1)
         
     # 생판회의를 위한 고객사-모델 심층 분석
-    sales_grouped = sales_df.groupby(['customer', 'model', 'ds'])['y'].sum().reset_index()
+    sales_grouped = sales_df.groupby(['customer', 'model', 'ds'])[['y', 'amount']].sum().reset_index()
     
     results = []
     pairs = sales_grouped[['customer', 'model']].drop_duplicates()
@@ -191,13 +209,22 @@ def analyze_models(sales_df, current_date=None):
         # Seasonality (성수기 파악)
         peak_season = detect_seasonality(past_m_df)
         
+        # 평균 단가 계산 (원/개): 금액(백만원) * 1,000,000 / 수량(개)
+        tot_qty = past_m_df['y'].sum()
+        tot_amt = past_m_df['amount'].sum()
+        if tot_qty > 0:
+            unit_price = (tot_amt * 1000000) / tot_qty
+        else:
+            unit_price = 0.0
+            
         results.append({
             '업체(거래선)': customer,
             'model': model,
             '12개월 평점(CV)': cv,
             '불규칙오더(변동성) 등급': vol_grade,
             '가이던스(액션플랜)': vol_action,
-            '역대 데이터 성수기 패턴': peak_season
+            '역대 데이터 성수기 패턴': peak_season,
+            '단가(원)': int(round(unit_price))
         })
         
     return pd.DataFrame(results)
@@ -283,12 +310,13 @@ def forecast_single_pair(row, sales_grouped, current_date, target_months):
 def generate_rolling_4m_forecast(sales_df, current_date=None):
     import concurrent.futures
     from functools import partial
+    import sys
     
     if current_date is None:
         today = datetime.datetime.now()
         current_date = datetime.datetime(today.year, today.month, 1)
         
-    sales_grouped = sales_df.groupby(['customer', 'model', 'ds'])['y'].sum().reset_index()
+    sales_grouped = sales_df.groupby(['customer', 'model', 'ds'])[['y', 'amount']].sum().reset_index()
     pairs = sales_grouped[['customer', 'model']].drop_duplicates()
     
     target_months = [current_date, 
@@ -300,15 +328,20 @@ def generate_rolling_4m_forecast(sales_df, current_date=None):
     rows_list = [row.to_dict() for _, row in pairs.iterrows()]
     
     max_workers = min(32, os.cpu_count() or 4)
-    print(f"Prophet 병렬 예측 연산 가동: 작업자 수 {max_workers}")
     
     worker_func = partial(forecast_single_pair, 
                           sales_grouped=sales_grouped, 
                           current_date=current_date, 
                           target_months=target_months)
                           
-    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
-        results = list(executor.map(worker_func, rows_list))
+    if sys.platform == 'win32':
+        print(f"Windows 환경 감지: ThreadPoolExecutor로 예측 연산 가동 (작업자 수 {max_workers})...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            results = list(executor.map(worker_func, rows_list))
+    else:
+        print(f"Prophet 병렬 예측 연산 가동 (ProcessPoolExecutor, 작업자 수 {max_workers})")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
+            results = list(executor.map(worker_func, rows_list))
         
     return pd.DataFrame(results), target_months
 
@@ -425,6 +458,14 @@ def calculate_net_requirements(final_df):
     # 3. 최종 추천 조달량 = (4개월 총예측량 * 버퍼율) - 현재 실재고량 (최소 0)
     final_df['최종 추천 조달량'] = ((final_df[pred_col] * buffer_rates) - final_df['현재 실재고량']).round().clip(lower=0).astype(int)
     
+    # 4. 최종 추천 조달 금액(백만원) = (최종 추천 조달량 * 단가(원)) / 1,000,000
+    if '단가(원)' in final_df.columns:
+        final_df['최종 추천 조달 금액(백만원)'] = (final_df['최종 추천 조달량'] * final_df['단가(원)']) / 1000000
+        # 소수점 둘째 자리까지 반올림
+        final_df['최종 추천 조달 금액(백만원)'] = final_df['최종 추천 조달 금액(백만원)'].round(2)
+    else:
+        final_df['최종 추천 조달 금액(백만원)'] = 0.0
+        
     return final_df
 
 

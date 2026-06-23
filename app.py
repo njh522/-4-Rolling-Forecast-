@@ -149,16 +149,33 @@ with tab1:
 
         month_cols = [f"{mon.year}년 {mon.month}월" for mon in tgt_months]
         cols = [
-            '업체(거래선)', 'model', '불규칙오더(변동성) 등급', '가이던스(액션플랜)', '역대 데이터 성수기 패턴',
-            '현재 실재고량'
+            '업체(거래선)', 'model', '불규칙오더(변동성) 등급', '단가(원)', '현재 실재고량'
         ] + month_cols + [
-            '4개월 총합계(자재준비)', '순소요량', '최종 추천 조달량'
+            '4개월 총합계(자재준비)', '순소요량', '최종 추천 조달량', '최종 추천 조달 금액(백만원)'
         ]
 
         # 존재하는 컬럼만 선택
         cols = [c for c in cols if c in final_df.columns]
-        show_final = final_df[cols].sort_values(by='최종 추천 조달량', ascending=False).reset_index(drop=True)
+        show_final = final_df[cols].sort_values(by='최종 추천 조달 금액(백만원)', ascending=False).reset_index(drop=True)
 
+        # 📊 요약 메트릭 배치
+        st.markdown("#### 📊 이번 달 롤링 조달 계획 요약")
+        sum_col1, sum_col2, sum_col3, sum_col4 = st.columns(4)
+        total_req = show_final['4개월 총합계(자재준비)'].sum() if '4개월 총합계(자재준비)' in show_final.columns else 0
+        total_net = show_final['순소요량'].sum() if '순소요량' in show_final.columns else 0
+        total_proc = show_final['최종 추천 조달량'].sum() if '최종 추천 조달량' in show_final.columns else 0
+        total_amt = show_final['최종 추천 조달 금액(백만원)'].sum() if '최종 추천 조달 금액(백만원)' in show_final.columns else 0.0
+        
+        with sum_col1:
+            st.metric("총 4개월 예측량", f"{int(total_req):,} 개")
+        with sum_col2:
+            st.metric("총 순소요량", f"{int(total_net):,} 개")
+        with sum_col3:
+            st.metric("총 추천 조달량", f"{int(total_proc):,} 개")
+        with sum_col4:
+            st.metric("💰 총 추천 조달 금액", f"{total_amt:,.2f} 백만 원")
+
+        st.markdown("#### 📋 조달 세부 계획 테이블")
         st.dataframe(show_final, use_container_width=True, height=600)
 
         csv = show_final.to_csv(index=False).encode('utf-8-sig')
@@ -191,11 +208,27 @@ with tab3:
 
     if selected_model:
         model_df = filtered_sales[(filtered_sales['customer'] == selected_cust) & (filtered_sales['model'] == selected_model)].sort_values(by='ds')
-        m_df_run = model_df.groupby('ds')['y'].sum().reset_index()
-
+        
+        # 모델의 단가 정보 가져오기
+        model_meta = filtered_analysis[(filtered_analysis['업체(거래선)'] == selected_cust) & (filtered_analysis['model'] == selected_model)]
+        unit_price = model_meta['단가(원)'].values[0] if not model_meta.empty and '단가(원)' in model_meta.columns else 0
+        
+        # 올해 누적 매출액 계산
         now = datetime.datetime.now()
         current_year = now.year
         current_month = now.month
+        
+        this_year_sales = model_df[model_df['ds'].dt.year == current_year]
+        this_year_amount = this_year_sales['amount'].sum() if 'amount' in this_year_sales.columns else 0.0
+        
+        # 📌 상단에 모델 단가 및 매출액 정보 표시
+        col_m1, col_m2 = st.columns(2)
+        with col_m1:
+            st.info(f"💵 **평균 단가**: {int(unit_price):,} 원 / 개")
+        with col_m2:
+            st.success(f"📈 **{current_year}년 누적 매출액**: {this_year_amount:.2f} 백만 원")
+
+        m_df_run = model_df.groupby('ds')['y'].sum().reset_index()
 
         m_df_run['year'] = m_df_run['ds'].dt.year
         m_df_run['month'] = m_df_run['ds'].dt.month
@@ -303,7 +336,7 @@ with tab3:
             paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
             xaxis=dict(tickmode='array', tickvals=list(range(1, 13)), ticktext=month_labels,
                        title='월', gridcolor='rgba(255,255,255,0.06)', range=[0.5, 12.5]),
-            yaxis=dict(title='출하량 (수량)', gridcolor='rgba(255,255,255,0.06)'),
+            yaxis=dict(title='출하량 (개)', gridcolor='rgba(255,255,255,0.06)'),
             legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='center', x=0.5, font=dict(size=12)),
             height=480, margin=dict(t=60, b=40), hovermode='x unified'
         )
